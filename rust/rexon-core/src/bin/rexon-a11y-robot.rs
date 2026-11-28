@@ -912,10 +912,12 @@ fn log_file(out: &Path, name: &str) -> Result<std::fs::File, String> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// While it lives, accessibility of the live session is on; the previous
-/// value of `org.a11y.Status.IsEnabled` is put back on drop.
+/// value of `org.a11y.Status.IsEnabled` is put back on drop. The guard that
+/// puts it back exists from the moment the switch is turned on
+/// (`sc::switch_on_for_run`), so a failed `GetAddress` or bus connection
+/// after that turns it off again too.
 struct LiveA11y {
-    session: Connection,
-    was_enabled: bool,
+    restore: sc::SwitchGuard<Box<dyn FnMut(bool)>>,
 }
 
 impl LiveA11y {
@@ -931,6 +933,11 @@ impl LiveA11y {
             .map(|_| ())
     }
 
+    /// Accessibility was off before the run and the run turned it on.
+    fn switched_on(&self) -> bool {
+        self.restore.switched_on()
+    }
+
     fn connect() -> Result<(LiveA11y, Atspi), String> {
         let session = Connection::session().map_err(|e| format!("session bus: {e}"))?;
         let was_enabled = session
@@ -939,23 +946,23 @@ impl LiveA11y {
             .and_then(|r| r.body().deserialize::<OwnedValue>().ok())
             .and_then(|v| bool::try_from(v).ok())
             .unwrap_or(false);
-        if !was_enabled {
-            LiveA11y::set_enabled(&session, true).map_err(|e| format!("org.a11y.Status.IsEnabled: {e}"))?;
-        }
-        let reply = session
-            .call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.a11y.Bus"), "GetAddress", &())
-            .map_err(|e| format!("org.a11y.Bus.GetAddress (is at-spi2-core installed?): {e}"))?;
-        let addr: String = reply.body().deserialize().map_err(|e| format!("accessibility address: {e}"))?;
-        let at = Atspi::connect(&addr)?;
-        Ok((LiveA11y { session, was_enabled }, at))
-    }
-}
-
-impl Drop for LiveA11y {
-    fn drop(&mut self) {
-        if !self.was_enabled {
-            let _ = LiveA11y::set_enabled(&self.session, false);
-        }
+        let back = session.clone();
+        let set: Box<dyn FnMut(bool)> = Box::new(move |on| {
+            let _ = LiveA11y::set_enabled(&back, on);
+        });
+        let (restore, at) = sc::switch_on_for_run(
+            was_enabled,
+            || LiveA11y::set_enabled(&session, true).map_err(|e| format!("org.a11y.Status.IsEnabled: {e}")),
+            set,
+            || {
+                let reply = session
+                    .call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.a11y.Bus"), "GetAddress", &())
+                    .map_err(|e| format!("org.a11y.Bus.GetAddress (is at-spi2-core installed?): {e}"))?;
+                let addr: String = reply.body().deserialize().map_err(|e| format!("accessibility address: {e}"))?;
+                Atspi::connect(&addr)
+            },
+        )?;
+        Ok((LiveA11y { restore }, at))
     }
 }
 
@@ -2422,7 +2429,7 @@ fn run_scenario(a: &Args, path: &Path) -> Result<(String, i32), String> {
     let mut live_a11y: Option<LiveA11y> = None;
     let session = if a.live {
         let (guard, at) = LiveA11y::connect()?;
-        if !guard.was_enabled {
+        if guard.switched_on() {
             journal.line("accessibility of the session switched on for the run (put back at the end)");
         }
         live_a11y = Some(guard);

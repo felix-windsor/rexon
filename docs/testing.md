@@ -379,7 +379,9 @@ $R --live --i-understand-this-changes-the-desktop \
 * only with a scenario and only with both flags (`a11y_scenario::live_gate`);
   `[stand]` and `only = "stand"` steps are skipped;
 * the accessibility bus of the session; if accessibility is off
-  (`org.a11y.Status.IsEnabled`), it is switched on for the run and put back after;
+  (`org.a11y.Status.IsEnabled`), it is switched on for the run and put back after —
+  on every way out, a failed connection right after the switch included
+  (`a11y_scenario::switch_on_for_run`);
 * the robot attaches to a running Rexon window (with `--window`: the process of
   that binary) or, when none runs, starts `--window` with
   `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` (and `LANGUAGE` of the scenario) and leaves it

@@ -221,6 +221,52 @@ pub fn live_gate(live: bool, confirmed: bool, has_scenario: bool) -> Result<bool
     }
 }
 
+/// Turns the session's accessibility switch back off when dropped, if the run
+/// turned it on. It is made the moment the switch is turned on — before the
+/// next step of the connection can fail — so every way out of a live run puts
+/// the switch back, an early error included. `set` is how the switch is set
+/// (the robot calls `org.a11y.Status.IsEnabled` over the session bus).
+pub struct SwitchGuard<S: FnMut(bool)> {
+    set: S,
+    switched_on: bool,
+}
+
+impl<S: FnMut(bool)> SwitchGuard<S> {
+    /// Did this run turn the switch on (and so will turn it off)?
+    pub fn switched_on(&self) -> bool {
+        self.switched_on
+    }
+}
+
+impl<S: FnMut(bool)> Drop for SwitchGuard<S> {
+    fn drop(&mut self) {
+        if self.switched_on {
+            (self.set)(false);
+        }
+    }
+}
+
+/// Turn the switch on for the run unless it `was_on`, then do the rest of the
+/// connection (`then`) under the guard: when `then` fails the guard is
+/// dropped and the switch goes back off; when it works the guard comes back
+/// with its result and is to be kept for the whole run.
+pub fn switch_on_for_run<S, T>(
+    was_on: bool,
+    turn_on: impl FnOnce() -> Result<(), String>,
+    set: S,
+    then: impl FnOnce() -> Result<T, String>,
+) -> Result<(SwitchGuard<S>, T), String>
+where
+    S: FnMut(bool),
+{
+    if !was_on {
+        turn_on()?;
+    }
+    let guard = SwitchGuard { set, switched_on: !was_on };
+    let value = then()?;
+    Ok((guard, value))
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Scenario format
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1232,6 +1278,46 @@ message = "window borders are returned separately"
         assert!(check_order(&nodes, &[], "Blue-Submarine").is_ok(), "the sidebar row is not a sibling");
         let e = check_order(&nodes, &[], "Menta").unwrap_err();
         assert!(e.contains("Blue-Submarine") && e.contains("Yaru-MATE-dark"), "{e}");
+    }
+
+    #[test]
+    fn the_switch_goes_back_on_every_way_out() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let rec = |c: &Rc<RefCell<Vec<bool>>>| {
+            let c = c.clone();
+            move |on: bool| c.borrow_mut().push(on)
+        };
+        let on = |c: &Rc<RefCell<Vec<bool>>>| {
+            let c = c.clone();
+            move || {
+                c.borrow_mut().push(true);
+                Ok(())
+            }
+        };
+        // Switched on, then the address or the bus connection fails: off again.
+        let r = switch_on_for_run(false, on(&calls), rec(&calls), || Err::<(), _>("GetAddress: no reply".to_string()));
+        assert_eq!(r.err().as_deref(), Some("GetAddress: no reply"));
+        assert_eq!(*calls.borrow(), vec![true, false]);
+        // Connected: the guard is kept for the run and puts it back at the end.
+        calls.borrow_mut().clear();
+        let (guard, v) = switch_on_for_run(false, on(&calls), rec(&calls), || Ok(7)).unwrap();
+        assert!(guard.switched_on() && v == 7);
+        assert_eq!(*calls.borrow(), vec![true]);
+        drop(guard);
+        assert_eq!(*calls.borrow(), vec![true, false]);
+        // It was on before the run: never touched, on success or failure.
+        calls.borrow_mut().clear();
+        let (guard, _) = switch_on_for_run(true, on(&calls), rec(&calls), || Ok(())).unwrap();
+        assert!(!guard.switched_on());
+        drop(guard);
+        assert!(switch_on_for_run(true, on(&calls), rec(&calls), || Err::<(), _>("x".to_string())).is_err());
+        assert!(calls.borrow().is_empty());
+        // Turning it on failed: nothing changed, nothing to put back.
+        let r = switch_on_for_run(false, || Err("Set: denied".to_string()), rec(&calls), || Ok(()));
+        assert_eq!(r.err().as_deref(), Some("Set: denied"));
+        assert!(calls.borrow().is_empty());
     }
 
     #[test]
