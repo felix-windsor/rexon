@@ -373,7 +373,7 @@ Live (`--live`) — the robot drives the window on the person's own desktop:
 ```bash
 $R --live --i-understand-this-changes-the-desktop \
    --scenario tools/robot-scenarios/mate-theme-apply.toml \
-   --window ~/Загрузки/Rexon/wt-appearance-fix/target-wt/release/rexon-main-window
+   --window path/to/another-worktree/target/release/rexon-main-window
 ```
 
 * only with a scenario and only with both flags (`a11y_scenario::live_gate`);
