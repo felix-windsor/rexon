@@ -28,7 +28,9 @@
 //! Safety: every action goes through `a11y_scenario::action_allowed` —
 //! without a scenario section tabs, search fields and search buttons only;
 //! with one also ordinary buttons, and a "dangerous" control (install /
-//! remove / apply / ...) only when the scenario lists it in `allow`.
+//! remove / apply / ...) only when the scenario lists it in `allow`. A key
+//! that activates something (Return, Space) is checked the same way against
+//! the focused element and the default buttons (`a11y_scenario::key_allowed`).
 //!
 //! Usage:
 //! ```text
@@ -85,12 +87,16 @@ const STATE_SELECTED: u32 = 23;
 const STATE_SENSITIVE: u32 = 24;
 const STATE_SHOWING: u32 = 25;
 const STATE_VISIBLE: u32 = 30;
+const STATE_IS_DEFAULT: u32 = 39;
 
 // AtspiKeySynthType::ATSPI_KEY_SYM and the X keysyms we send.
 const KEY_SYM: u32 = 3;
 const KEYSYM_TAB: i32 = 0xff09;
 const KEYSYM_RETURN: i32 = 0xff0d;
 const KEYSYM_SPACE: i32 = 0x20;
+/// How a key refused by the door starts its error: the step fails then, while
+/// a key that was sent but got no reply does not fail a `type` step.
+const KEY_REFUSED: &str = "refused: ";
 
 /// Limits of one tree walk: a runaway model must not hang the run.
 const MAX_NODES: usize = 20000;
@@ -1159,6 +1165,27 @@ impl Session {
         }
     }
 
+    /// What a key would land on: the deepest focused element and the default
+    /// buttons of the active Rexon window (of every Rexon window when none
+    /// says it is active), each with the title of its window (empty for the
+    /// main one).
+    fn key_targets(&self) -> (Vec<(Node, String)>, Vec<(Node, String)>) {
+        let wins = self.windows();
+        let active: Vec<&Win> = wins.iter().filter(|w| w.active).collect();
+        let wins: Vec<&Win> = if active.is_empty() { wins.iter().collect() } else { active };
+        let (mut focused, mut defaults) = (Vec::new(), Vec::new());
+        for w in wins {
+            let context = if w.main { String::new() } else { w.title.clone() };
+            let nodes = self.at.walk(&w.obj, true);
+            // Containers report "focused" too when the focus is inside them.
+            if let Some(n) = nodes.iter().filter(|n| n.has(STATE_FOCUSED) && n.depth > 0).max_by_key(|n| n.depth) {
+                focused.push((n.clone(), context.clone()));
+            }
+            defaults.extend(nodes.into_iter().filter(|n| n.has(STATE_IS_DEFAULT) && n.on_screen()).map(|n| (n, context.clone())));
+        }
+        (focused, defaults)
+    }
+
     /// Elements matching `t` on screen, with the title of their window
     /// (empty for the main window), dialogs first.
     fn find(&self, t: &Target) -> Vec<(Node, String)> {
@@ -1400,8 +1427,15 @@ impl Driver<'_> {
         res
     }
 
-    fn key(&mut self, name: &str, keysym: i32) -> Result<(), String> {
+    /// Send a key to the active Rexon window. A key that activates something
+    /// (Return, Space…) goes through the door like a press of what it lands
+    /// on: the focused element and, for Return, the default buttons
+    /// (`sc::key_allowed`). `expected` — the element the robot has just
+    /// focused itself (already through the door): it stands for the focus
+    /// when the toolkit reports none.
+    fn key(&mut self, name: &str, keysym: i32, expected: Option<(&Node, &str)>) -> Result<(), String> {
         let res = (|| {
+            self.key_door(name, keysym, expected)?;
             let mut how = String::new();
             if self.live {
                 if let Some(a) = self.s.ensure_active()? {
@@ -1412,6 +1446,25 @@ impl Driver<'_> {
         })();
         self.log(format!("key {name}: {res:?}"));
         res.map(|_| ())
+    }
+
+    fn key_door(&self, name: &str, keysym: i32, expected: Option<(&Node, &str)>) -> Result<(), String> {
+        if sc::key_effect(keysym).is_none() {
+            return Ok(());
+        }
+        let (mut focused, defaults) = self.s.key_targets();
+        if focused.is_empty() {
+            focused.extend(expected.map(|(n, c)| (n.clone(), c.to_string())));
+        }
+        // The door reads the name and the description together, as for a press.
+        let owned = |v: &[(Node, String)]| -> Vec<(String, String, String)> {
+            v.iter().map(|(n, c)| (n.role.clone(), n.label(), c.clone())).collect()
+        };
+        let (f, d) = (owned(&focused), owned(&defaults));
+        fn refs(v: &[(String, String, String)]) -> Vec<sc::KeyTarget<'_>> {
+            v.iter().map(|(role, name, context)| sc::KeyTarget { role, name, context }).collect()
+        }
+        sc::key_allowed(name, keysym, &refs(&f), &refs(&d), &self.policy).map_err(|e| format!("{KEY_REFUSED}{e}"))
     }
 
     /// Switches to a section tab: the AT-SPI "Press" action when the tab offers
@@ -1425,7 +1478,7 @@ impl Driver<'_> {
             return Ok("action Press".into());
         }
         std::thread::sleep(Duration::from_millis(200));
-        self.key("space", KEYSYM_SPACE)?;
+        self.key("space", KEYSYM_SPACE, Some((tab, "")))?;
         Ok("the Space key (the tab has no Press action)".into())
     }
 }
@@ -1641,7 +1694,7 @@ fn run_audit(a: &Args) -> Result<String, String> {
                         // Confirm with Enter, like a person: focus the field first.
                         let enter = drv.focus(f, "").and_then(|_| {
                             std::thread::sleep(Duration::from_millis(300));
-                            drv.key("Return", KEYSYM_RETURN)
+                            drv.key("Return", KEYSYM_RETURN, Some((f, "")))
                         });
                         drv.log(format!("Enter in \"{}\": {:?}", f.name, enter));
                     }
@@ -2307,8 +2360,13 @@ impl Run<'_> {
                     Ok(back) => {
                         let enter = self.drv.focus(&node, &c).and_then(|_| {
                             std::thread::sleep(Duration::from_millis(300));
-                            self.drv.key("Return", KEYSYM_RETURN)
+                            self.drv.key("Return", KEYSYM_RETURN, Some((&node, &c)))
                         });
+                        if let Err(e) = enter.as_ref() {
+                            if e.starts_with(KEY_REFUSED) {
+                                return Outcome::Fail(format!("{} now holds \"{back}\", but Enter is {e}", node.short()));
+                            }
+                        }
                         std::thread::sleep(settle);
                         Outcome::Pass(format!("{} now holds \"{back}\"; Enter: {enter:?}", node.short()))
                     }
@@ -2317,7 +2375,7 @@ impl Run<'_> {
             }
             Action::Key(k) => {
                 let sym = sc::keysym(k).unwrap_or(KEYSYM_RETURN);
-                match self.drv.key(k, sym) {
+                match self.drv.key(k, sym, None) {
                     Ok(()) => {
                         std::thread::sleep(settle);
                         Outcome::Pass(format!("key {k}"))

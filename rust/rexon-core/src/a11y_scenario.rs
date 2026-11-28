@@ -731,6 +731,72 @@ pub fn keysym(name: &str) -> Option<i32> {
     KEYS.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| *v)
 }
 
+/// What a key press may set off besides moving the focus or closing a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyEffect {
+    /// Presses the focused element (Space).
+    Focused,
+    /// Presses the focused element or, in a dialog, its default button
+    /// (Return, Enter of the keypad).
+    FocusedOrDefault,
+}
+
+/// Keys that activate something, by X keysym: Return, KP_Enter, ISO_Enter,
+/// space, KP_Space. Escape, Tab and the arrows only move or close.
+pub const ACTIVATING_KEYSYMS: &[(i32, KeyEffect)] = &[
+    (0xff0d, KeyEffect::FocusedOrDefault),
+    (0xff8d, KeyEffect::FocusedOrDefault),
+    (0xfe34, KeyEffect::FocusedOrDefault),
+    (0x20, KeyEffect::Focused),
+    (0xff80, KeyEffect::Focused),
+];
+
+/// What the key `keysym` sets off; `None` — it does not activate anything.
+pub fn key_effect(keysym: i32) -> Option<KeyEffect> {
+    ACTIVATING_KEYSYMS.iter().find(|(k, _)| *k == keysym).map(|(_, e)| *e)
+}
+
+/// An element an activating key would act on: the focused one or a default
+/// button. `context` — the title of its window when it is not the main one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyTarget<'a> {
+    pub role: &'a str,
+    pub name: &'a str,
+    pub context: &'a str,
+}
+
+/// The safety door for a key press. A key that activates something (see
+/// [`ACTIVATING_KEYSYMS`]) is the same as pressing what it lands on, so it
+/// passes only when [`action_allowed`] would let the robot press the focused
+/// element — or type into it, when it is a text field — and, for Return, every
+/// default button on screen. With no focused element seen nothing is known
+/// about where the key goes, and it is refused.
+///
+/// * `focused` — the focused element of the window that takes the key (of
+///   every Rexon window when the active one is not known);
+/// * `defaults` — the buttons marked "default" in those windows.
+pub fn key_allowed(name: &str, keysym: i32, focused: &[KeyTarget], defaults: &[KeyTarget], policy: &Policy) -> Result<(), String> {
+    let Some(effect) = key_effect(keysym) else { return Ok(()) };
+    if focused.is_empty() {
+        return Err(format!("no focused element is seen: \"{name}\" could press anything (a default button the scenario does not allow)"));
+    }
+    for f in focused {
+        let res = if matches!(f.role, "text" | "entry") {
+            action_allowed(f.role, f.name, f.context, Intent::SetText, "", policy)
+        } else {
+            action_allowed(f.role, f.name, f.context, Intent::Action, "Press", policy)
+        };
+        res.map_err(|e| format!("\"{name}\" would press the focused [{}] \"{}\": {e}", f.role, f.name.trim()))?;
+    }
+    if effect == KeyEffect::FocusedOrDefault {
+        for d in defaults {
+            action_allowed(d.role, d.name, d.context, Intent::Action, "Press", policy)
+                .map_err(|e| format!("\"{name}\" would press the default button \"{}\": {e}", d.name.trim()))?;
+        }
+    }
+    Ok(())
+}
+
 /// A file name piece for a step: `03-press-apply`.
 pub fn file_slug(index: usize, label: &str) -> String {
     let mut s = String::new();
@@ -1318,6 +1384,43 @@ message = "window borders are returned separately"
         let r = switch_on_for_run(false, || Err("Set: denied".to_string()), rec(&calls), || Ok(()));
         assert_eq!(r.err().as_deref(), Some("Set: denied"));
         assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn activating_keys_are_checked_like_a_press() {
+        let scen = Policy { scenario: true, allow: vec!["Apply theme".into()] };
+        let ret = keysym("Return").unwrap();
+        let space = keysym("space").unwrap();
+        let t = |role, name, context| KeyTarget { role, name, context };
+        // Focus on a dangerous button the scenario does not list: Return and
+        // Space would press it — refused; the listed one passes.
+        let e = key_allowed("Return", ret, &[t("push button", "Install", "")], &[], &scen).unwrap_err();
+        assert!(e.contains("Install") && e.contains("allow"), "{e}");
+        assert!(key_allowed("space", space, &[t("push button", "Remove", "")], &[], &scen).is_err());
+        assert!(key_allowed("Return", ret, &[t("push button", "Apply theme", "")], &[], &scen).is_ok());
+        // A field in focus, but the window's default button would take Return.
+        let field = [t("text", "Name", "")];
+        let e = key_allowed("Return", ret, &field, &[t("push button", "Apply", "")], &scen).unwrap_err();
+        assert!(e.contains("default button") && e.contains("Apply"), "{e}");
+        // Space does not press the default button.
+        assert!(key_allowed("space", space, &field, &[t("push button", "Apply", "")], &scen).is_ok());
+        assert!(key_allowed("Return", ret, &field, &[t("push button", "OK", "")], &scen).is_ok());
+        // Without a scenario only a search field takes Return.
+        assert!(key_allowed("Return", ret, &[t("text", "Search themes", "")], &[], &Policy::safe()).is_ok());
+        assert!(key_allowed("Return", ret, &[t("text", "Name", "")], &[], &Policy::safe()).is_err());
+        // In a dialog that changes the system: only its exits.
+        assert!(key_allowed("Return", ret, &[t("push button", "Cancel", "Apply theme?")], &[], &scen).is_ok());
+        assert!(key_allowed("Return", ret, &[t("push button", "Yes", "Remove desktop?")], &[], &scen).is_err());
+        // Unknown focus: refused; the keypad Enter is Return too.
+        assert!(key_allowed("Return", ret, &[], &[], &scen).unwrap_err().contains("no focused element"));
+        assert_eq!(key_effect(0xff8d), Some(KeyEffect::FocusedOrDefault));
+        // Keys that only move or close pass whatever is focused.
+        for k in ["Escape", "Tab", "Up", "Down", "Left", "Right"] {
+            assert!(key_allowed(k, keysym(k).unwrap(), &[t("push button", "Install", "")], &[t("push button", "Apply", "")], &scen).is_ok(), "{k}");
+        }
+        // Every activating key of the list a scenario may press is gated.
+        assert_eq!(key_effect(keysym("Enter").unwrap()), Some(KeyEffect::FocusedOrDefault));
+        assert_eq!(key_effect(space), Some(KeyEffect::Focused));
     }
 
     #[test]

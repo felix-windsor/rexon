@@ -336,7 +336,13 @@ branch's window binary (`--window …/wt-<branch>/target-wt/release/rexon-main-w
   has such a word, every button but Cancel/Close/No/Back must be listed;
 * never: a `password text` field, a window that looks like a password prompt
   (polkit, "Authentication", "пароль"…), an element of another program. `allow`
-  cannot list a password prompt.
+  cannot list a password prompt;
+* a key that activates something (Return, KP_Enter, Space — `ACTIVATING_KEYSYMS`,
+  of a `key` step, the Enter after `type`, the Space on a tab) is a press of what it
+  lands on: the focused element (a text field — as typing into it) and, for
+  Return, every default button of the window must pass the same door
+  (`key_allowed`); with no focused element seen the key is refused. Escape, Tab and
+  the arrows pass.
 
 The robot never types a password and never answers a polkit window. When a step
 reaches one, the run stops with code 4 and says where. On the stand that is the
