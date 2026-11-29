@@ -126,3 +126,13 @@ test('run: ticked from the start posts nothing; the owner is not checked', async
   assert.equal(r.calls.created, 0);
   assert.equal(r.calls.failed, null);
 });
+
+test('a ticked box inside a fenced code block does not count', () => {
+  const line = '- [x] I agree to the [Contributor License Agreement](x). I keep the copyright to my work.';
+  assert.strictEqual(claState('```\n' + line + '\n```'), 'missing');
+  assert.strictEqual(claState('~~~md\n' + line + '\n~~~'), 'missing');
+  assert.strictEqual(claState('```\n' + line), 'missing'); // unclosed fence
+  const unticked = line.replace('[x]', '[ ]');
+  assert.strictEqual(claState('```\n' + line + '\n```\n' + unticked), 'unticked');
+  assert.strictEqual(claState('````\n```\n' + line + '\n````\n' + line), 'accepted');
+});

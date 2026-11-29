@@ -21,9 +21,31 @@ const CLA_ITEM =
   /^[ \t]*[-*+][ \t]+\[([ xX])\][ \t]+I agree to the \[?Contributor License Agreement\b/gim;
 
 // Returns 'accepted', 'unticked' or 'missing'.
+// Drop fenced code blocks (``` or ~~~, up to three spaces of indent): GitHub
+// renders a "- [x]" line inside them as plain code, not as a ticked box.
+// An unclosed fence runs to the end of the text, as in CommonMark.
+function stripFencedBlocks(text) {
+  const out = [];
+  let fence = null;
+  for (const line of text.split(/\r?\n/)) {
+    const open = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
+      continue;
+    }
+    if (open && !(open[1][0] === '`' && line.slice(line.indexOf(open[1]) + open[1].length).includes('`'))) {
+      fence = open[1];
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
 function claState(body) {
-  // A box inside an HTML comment is not visible and does not count.
-  const text = String(body || '').replace(/<!--[\s\S]*?-->/g, '');
+  // A box inside an HTML comment or a code block is not a box and does not count.
+  const text = stripFencedBlocks(String(body || '').replace(/<!--[\s\S]*?-->/g, ''));
   let found = false;
   for (const match of text.matchAll(CLA_ITEM)) {
     found = true;
@@ -107,4 +129,5 @@ async function run({ github, context, core }) {
   }
 }
 
-module.exports = { claState, isExempt, commentBody, run, MARKER };
+module.exports = {
+  stripFencedBlocks, claState, isExempt, commentBody, run, MARKER };
